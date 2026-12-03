@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
-
 import { z } from "zod";
 
 import {
+  groupUnknownHistories,
   parseEvidenceBundle,
-  serializeEvidenceBundle,
+  referencedEvidenceIds,
+  serializeValidatedEvidenceBundle,
   type EvidenceBundle,
 } from "./evidenceBundle.js";
 import { AnalysisInputError } from "./analysisErrorCore.js";
@@ -12,6 +12,7 @@ import type { ResidualUnknown } from "./residualUnknown.js";
 import { digestSchema, prefixedDigestSchema } from "./../domain/digests.js";
 import { comparisonStatusSchema } from "./comparisonStatus.js";
 import { localPathStringSchema } from "./localPath.js";
+import { sha256Hex } from "../kernel/sha256Hex.js";
 
 const evidenceIdSchema = prefixedDigestSchema("ev");
 const classificationSchema = z.enum([
@@ -29,7 +30,7 @@ export const bundleComparisonInputSchema = z.strictObject({
   right_bundle_path: localPathStringSchema,
   record_pairs: z
     .array(
-      z.object({
+      z.strictObject({
         left_evidence_id: evidenceIdSchema,
         right_evidence_id: evidenceIdSchema,
       }),
@@ -219,8 +220,8 @@ const recordPairFailure = (
   ]);
 
 const compareUnknowns = (left: EvidenceBundle, right: EvidenceBundle) => {
-  const leftHistories = histories(left.unknowns);
-  const rightHistories = histories(right.unknowns);
+  const leftHistories = groupUnknownHistories(left.unknowns);
+  const rightHistories = groupUnknownHistories(right.unknowns);
   const ids = [...new Set([...leftHistories.keys(), ...rightHistories.keys()])];
   const changes: BundleChange[] = [];
   const summary = {
@@ -237,19 +238,19 @@ const compareUnknowns = (left: EvidenceBundle, right: EvidenceBundle) => {
       changes.push(unknownChange(id, "unknown", leftHistory, rightHistory));
       continue;
     }
-    const leftDigests = leftHistory.map(
-      ({ revision_digest: digest }) => digest,
-    );
-    const rightDigests = rightHistory.map(
-      ({ revision_digest: digest }) => digest,
-    );
-    if (same(leftDigests, rightDigests)) {
+    const sharedLength = Math.min(leftHistory.length, rightHistory.length);
+    let matching = 0;
+    while (
+      matching < sharedLength &&
+      leftHistory[matching]!.revision_digest ===
+        rightHistory[matching]!.revision_digest
+    )
+      matching += 1;
+    const advanced = matching === sharedLength;
+    if (advanced && leftHistory.length === rightHistory.length) {
       summary.unknowns_unchanged += 1;
       continue;
     }
-    const advanced =
-      isPrefix(leftDigests, rightDigests) ||
-      isPrefix(rightDigests, leftDigests);
     summary[advanced ? "unknowns_advanced" : "unknowns_diverged"] += 1;
     changes.push(
       unknownChange(
@@ -290,41 +291,11 @@ const unknownChange = (
       : [],
 });
 
-const histories = (unknowns: readonly ResidualUnknown[]) => {
-  const output = new Map<string, ResidualUnknown[]>();
-  for (const unknown of unknowns) {
-    const history = output.get(unknown.unknown_id) ?? [];
-    history.push(unknown);
-    output.set(unknown.unknown_id, history);
-  }
-  return output;
-};
-
 const historyEvidenceIds = (history: readonly ResidualUnknown[]): string[] =>
-  [
-    ...new Set(
-      history.flatMap((item) => [
-        ...item.supporting_evidence_ids,
-        ...item.contradicting_evidence_ids,
-        ...item.mutation_evidence_ids,
-        ...(item.resolution?.evidence_ids ?? []),
-      ]),
-    ),
-  ].sort(ascii);
+  [...new Set(history.flatMap(referencedEvidenceIds))].sort(ascii);
 
 const bundleDigest = (bundle: EvidenceBundle): string =>
-  createHash("sha256").update(serializeEvidenceBundle(bundle)).digest("hex");
-
-const same = (left: readonly string[], right: readonly string[]): boolean =>
-  left.length === right.length &&
-  left.every((value, index) => value === right[index]);
-
-const isPrefix = (
-  shorter: readonly string[],
-  longer: readonly string[],
-): boolean =>
-  shorter.length < longer.length &&
-  shorter.every((value, index) => value === longer[index]);
+  sha256Hex(serializeValidatedEvidenceBundle(bundle));
 
 const ascii = (left: string, right: string): number =>
   left < right ? -1 : left > right ? 1 : 0;

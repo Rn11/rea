@@ -3,8 +3,38 @@ import { createHash } from "node:crypto";
 import { expect, it } from "vitest";
 
 import { parseReferenceSourceEntries } from "./ReferenceSourceImportEntries.js";
-import { historicalSourceLanguages } from "../domain/referenceSourceGraph.js";
+import {
+  historicalSourceInventoryHasPartialFacts,
+  historicalSourceLanguages,
+} from "../domain/referenceSourceGraph.js";
 import type { ReferenceSourceRead } from "../reference/ReferenceSourceReaderTypes.js";
+
+const sourceFile = (
+  path: string,
+  content: string,
+): ReferenceSourceRead["entries"][number] => ({
+  status: "read",
+  kind: "file",
+  path,
+  bytes: Buffer.from(content),
+  size: Buffer.byteLength(content),
+});
+
+const readSourceFiles = (
+  files: readonly (readonly [
+    path: string,
+    content: string,
+    ...expectations: unknown[],
+  ])[],
+): ReferenceSourceRead => ({
+  root: "/selected/source",
+  entries: files.map(([path, content]) => sourceFile(path, content)),
+  bytesRead: files.reduce(
+    (sum, [, content]) => sum + Buffer.byteLength(content),
+    0,
+  ),
+  limitations: [],
+});
 
 it("projects an unsupported non-regular entry as unknown kind instead of file", () => {
   const read: ReferenceSourceRead = {
@@ -69,21 +99,7 @@ it("keeps source entries when a module has an empty specifier", () => {
     ["main.mjs", 'import "";\n'],
     ["other.txt", "retained\n"],
   ] as const;
-  const read: ReferenceSourceRead = {
-    root: "/selected/source",
-    entries: files.map(([path, content]) => ({
-      status: "read",
-      kind: "file",
-      path,
-      bytes: Buffer.from(content),
-      size: Buffer.byteLength(content),
-    })),
-    bytesRead: files.reduce(
-      (sum, [, content]) => sum + Buffer.byteLength(content),
-      0,
-    ),
-    limitations: [],
-  };
+  const read = readSourceFiles(files);
 
   const parsed = parseReferenceSourceEntries(read, []);
 
@@ -92,10 +108,89 @@ it("keeps source entries when a module has an empty specifier", () => {
     "other.txt",
   ]);
   expect(parsed.relationships).toEqual([]);
-  expect(parsed.limitations).toEqual([
-    "Empty module specifier in main.mjs was not recorded as a relationship.",
+  expect(parsed.limitations).toHaveLength(1);
+  expect(parsed.limitations[0]).toContain("main.mjs");
+  expect(parsed.limitations[0]).toMatch(/empty.*specifier/iu);
+  expect(parsed.limitations[0]).toMatch(/not recorded.*relationship/iu);
+});
+
+it("resolves immediately invoked loaders from their proven source bases", () => {
+  const files = [
+    [
+      "main.cjs",
+      '(() => require)()("./dep.cjs"); (() => () => {})()("./local.cjs");',
+    ],
+    [
+      "main.mjs",
+      [
+        'import {createRequire} from "node:module";',
+        'createRequire(new URL("./sub/base.cjs", import.meta.url))("./dep.cjs");',
+        'createRequire(new URL("./sub/base.cjs", import.meta.url)).call(null, "./member.cjs");',
+      ].join("\n"),
+    ],
+    ["dep.cjs", ""],
+    ["sub/dep.cjs", ""],
+    ["member.cjs", ""],
+    ["sub/member.cjs", ""],
+  ] as const;
+  const parsed = parseReferenceSourceEntries(readSourceFiles(files), []);
+  expect(
+    parsed.relationships.filter(({ kind }) => kind === "requires"),
+  ).toEqual([
+    {
+      from_path: "main.cjs",
+      to: "dep.cjs",
+      kind: "requires",
+      resolution: "internal",
+      parse_state: "parsed",
+    },
+    {
+      from_path: "main.mjs",
+      to: "sub/dep.cjs",
+      kind: "requires",
+      resolution: "internal",
+      parse_state: "parsed",
+    },
   ]);
 });
+
+it.each([
+  ["function load(name) { require(name); }", true],
+  ["function load(args) { require.apply(null, args); }", true],
+  ["function load(require, name) { require(name); }", false],
+  ["require(7); require();", false],
+] as const)(
+  "reports unresolved CommonJS target coverage for %s",
+  (source, partial) => {
+    const bytes = Buffer.from(source);
+    const parsed = parseReferenceSourceEntries(
+      {
+        root: "/selected/source",
+        entries: [
+          {
+            status: "read",
+            kind: "file",
+            path: "main.cjs",
+            bytes,
+            size: bytes.length,
+          },
+        ],
+        bytesRead: bytes.length,
+        limitations: [],
+      },
+      [],
+    );
+    expect(parsed.relationships).toEqual([]);
+    expect(
+      historicalSourceInventoryHasPartialFacts({
+        ...parsed,
+        parse_failures: parsed.parseFailures,
+        exclusions: [],
+      }),
+    ).toBe(partial);
+    expect(parsed.entries[0]?.limitations).toEqual(parsed.limitations);
+  },
+);
 
 it("retains Kotlin source identity and language across the inventory projection", () => {
   const files = [
@@ -115,21 +210,7 @@ it("retains Kotlin source identity and language across the inventory projection"
     ["MainActivity.kt.backup", "backup\n", ["unknown"], null],
     ["Legacy.java", "class Legacy {}\n", ["source"], "Java"],
   ] as const;
-  const read: ReferenceSourceRead = {
-    root: "/selected/source",
-    entries: files.map(([path, content]) => ({
-      status: "read",
-      kind: "file",
-      path,
-      bytes: Buffer.from(content),
-      size: Buffer.byteLength(content),
-    })),
-    bytesRead: files.reduce(
-      (sum, [, content]) => sum + Buffer.byteLength(content),
-      0,
-    ),
-    limitations: [],
-  };
+  const read = readSourceFiles(files);
   const parsed = parseReferenceSourceEntries(read, []);
   for (const [path, content, classifications, language] of files)
     expect(parsed.entries).toContainEqual({
@@ -174,21 +255,7 @@ it("resolves declared package mains and index fallback from source-owned fields"
     ["json-package/index.js", 'module.exports = "fallback index";\n'],
     ["emitted.ts", 'export const value = "source counterpart";\n'],
   ] as const;
-  const read: ReferenceSourceRead = {
-    root: "/selected/source",
-    entries: files.map(([path, content]) => ({
-      status: "read",
-      kind: "file",
-      path,
-      bytes: Buffer.from(content),
-      size: Buffer.byteLength(content),
-    })),
-    bytesRead: files.reduce(
-      (sum, [, content]) => sum + Buffer.byteLength(content),
-      0,
-    ),
-    limitations: [],
-  };
+  const read = readSourceFiles(files);
 
   const previous = Object.getOwnPropertyDescriptor(Object.prototype, "main");
   let parsed: ReturnType<typeof parseReferenceSourceEntries>;
@@ -279,21 +346,7 @@ it("matches package manifests by exact or unique canonical directory identity", 
       'module.exports = "decomposed";\n',
     ],
   ] as const;
-  const read: ReferenceSourceRead = {
-    root: "/selected/source",
-    entries: files.map(([path, content]) => ({
-      status: "read",
-      kind: "file",
-      path,
-      bytes: Buffer.from(content),
-      size: Buffer.byteLength(content),
-    })),
-    bytesRead: files.reduce(
-      (sum, [, content]) => sum + Buffer.byteLength(content),
-      0,
-    ),
-    limitations: [],
-  };
+  const read = readSourceFiles(files);
 
   const parsed = parseReferenceSourceEntries(read, []);
 
@@ -315,21 +368,7 @@ it("resolves extensionless imports and requires to .mts and .cts files and direc
     ["src/cjs.cts", "module.exports = { cjs: 3 };\n"],
     ["src/pkg-cjs/index.cts", "module.exports = { pkgCjs: 4 };\n"],
   ] as const;
-  const read: ReferenceSourceRead = {
-    root: "/selected/source",
-    entries: files.map(([path, content]) => ({
-      status: "read",
-      kind: "file",
-      path,
-      bytes: Buffer.from(content),
-      size: Buffer.byteLength(content),
-    })),
-    bytesRead: files.reduce(
-      (sum, [, content]) => sum + Buffer.byteLength(content),
-      0,
-    ),
-    limitations: [],
-  };
+  const read = readSourceFiles(files);
   const parsed = parseReferenceSourceEntries(read, []);
   expect(parsed.relationships).toEqual(
     expect.arrayContaining([
@@ -366,30 +405,20 @@ it("resolves extensionless imports and requires to .mts and .cts files and direc
 });
 
 it("does not infer missing candidates or manifests from partial directory enumeration", () => {
-  const file = (
-    path: string,
-    content: string,
-  ): ReferenceSourceRead["entries"][number] => ({
-    status: "read",
-    kind: "file",
-    path,
-    bytes: Buffer.from(content),
-    size: Buffer.byteLength(content),
-  });
   const read: ReferenceSourceRead = {
     root: "/selected/source",
     bytesRead: 0,
     limitations: [],
     entries: [
-      file("package.json", '{"type":"commonjs"}'),
-      file(
+      sourceFile("package.json", '{"type":"commonjs"}'),
+      sourceFile(
         "main.cjs",
         'require("./pkg"); require("./other"); require("./exact.js");',
       ),
-      file("pkg/index.js", "module.exports = 1;"),
-      file("other/index.js", "module.exports = 1;"),
-      file("exact.js", "module.exports = 1;"),
-      file("pkg/source.js", 'require("../exact.js");'),
+      sourceFile("pkg/index.js", "module.exports = 1;"),
+      sourceFile("other/index.js", "module.exports = 1;"),
+      sourceFile("exact.js", "module.exports = 1;"),
+      sourceFile("pkg/source.js", 'require("../exact.js");'),
       {
         status: "failed",
         kind: "directory",
@@ -444,13 +473,7 @@ it.each(["failed", "excluded"] as const)(
       bytesRead: 0,
       limitations: [],
       entries: [
-        ...files.map(([path, content]) => ({
-          status: "read" as const,
-          kind: "file" as const,
-          path,
-          bytes: Buffer.from(content),
-          size: Buffer.byteLength(content),
-        })),
+        ...files.map(([path, content]) => sourceFile(path, content)),
         ...(state === "failed"
           ? [
               {
@@ -500,13 +523,7 @@ it("retains observed manifests and closer completed scopes inside a partial inve
       bytesRead: 0,
       limitations: [],
       entries: [
-        ...files.map(([path, content]) => ({
-          status: "read" as const,
-          kind: "file" as const,
-          path,
-          bytes: Buffer.from(content),
-          size: Buffer.byteLength(content),
-        })),
+        ...files.map(([path, content]) => sourceFile(path, content)),
         {
           status: "failed",
           kind: "directory",
@@ -553,13 +570,7 @@ it("keeps ambiguous directory coverage unknown while honoring exact directory id
       bytesRead: 0,
       limitations: [],
       entries: [
-        ...files.map(([path, content]) => ({
-          status: "read" as const,
-          kind: "file" as const,
-          path,
-          bytes: Buffer.from(content),
-          size: Buffer.byteLength(content),
-        })),
+        ...files.map(([path, content]) => sourceFile(path, content)),
         {
           status: "failed",
           kind: "directory",
@@ -596,13 +607,7 @@ it("does not skip an ambiguous higher priority file for an observed extension fa
       root: "/selected/source",
       bytesRead: 0,
       limitations: [],
-      entries: files.map(([path, content]) => ({
-        status: "read" as const,
-        kind: "file" as const,
-        path,
-        bytes: Buffer.from(content),
-        size: Buffer.byteLength(content),
-      })),
+      entries: files.map(([path, content]) => sourceFile(path, content)),
     },
     [],
   );
@@ -625,17 +630,35 @@ it("prefers a later exact filename over an earlier unique canonical candidate", 
       root: "/selected/source",
       bytesRead: 0,
       limitations: [],
-      entries: files.map(([path, content]) => ({
-        status: "read" as const,
-        kind: "file" as const,
-        path,
-        bytes: Buffer.from(content),
-        size: Buffer.byteLength(content),
-      })),
+      entries: files.map(([path, content]) => sourceFile(path, content)),
     },
     [],
   );
   expect(parsed.relationships).toEqual([
     expect.objectContaining({ to: `${composed}.js`, resolution: "internal" }),
   ]);
+});
+
+it("retains a missing target's directory requirement when rebasing from the inventory root", () => {
+  const read: ReferenceSourceRead = {
+    root: "/selected",
+    entries: [
+      {
+        status: "read",
+        kind: "symlink",
+        path: "nested/link",
+        target: "sub/missing/",
+        targetState: "missing",
+      },
+    ],
+    bytesRead: 0,
+    limitations: [],
+  };
+  expect(parseReferenceSourceEntries(read, []).entries).toContainEqual(
+    expect.objectContaining({
+      path: "nested/link",
+      target: "../sub/missing/",
+      target_state: "missing",
+    }),
+  );
 });
